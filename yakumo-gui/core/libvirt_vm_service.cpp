@@ -505,8 +505,10 @@ VMResult LibvirtVMService::createSnapshot(
     virDomainSnapshotPtr snap = virDomainSnapshotCreateXML(dom, xml.str().c_str(), 0);
 
     if (!snap) {
+        // 失敗理由は virDomainFree より先に取り出す（Free を呼ぶと Libvirt 内部のエラーが消える）
+        std::string reason = virGetLastErrorMessage();
         virDomainFree(dom);
-        return VMResult::failure("Failed to create snapshot");
+        return VMResult::failure("Failed to create snapshot '" + snapshotName + "': " + reason);
     }
 
     virDomainSnapshotFree(snap);        // 確保した順と逆に解放
@@ -536,8 +538,10 @@ VMResult LibvirtVMService::listSnapshots(const std::string& vmName, std::vector<
     int count = virDomainListAllSnapshots(dom, &snaps, 0);
 
     if (count < 0) {
+        // 失敗理由は virDomainFree より先に取り出す（Free を呼ぶと Libvirt 内部のエラーが消える）
+        std::string reason = virGetLastErrorMessage();
         virDomainFree(dom);
-        return VMResult::failure("Failed to list snapshots");
+        return VMResult::failure("Failed to list snapshots of '" + vmName + "': " + reason);
     }
 
     for (int i = 0; i < count; i++) {
@@ -590,11 +594,18 @@ VMResult LibvirtVMService::revertSnapshot(const std::string& vmName, const std::
 
     int ret = virDomainRevertToSnapshot(snap, 0);       // 復元実行
 
+    if (ret != 0) {
+        // 失敗理由は Free より先に取り出す（Free を呼ぶと Libvirt 内部のエラーが消える）
+        std::string reason = virGetLastErrorMessage();
+        virDomainSnapshotFree(snap);
+        virDomainFree(dom);
+        return VMResult::failure("Failed to revert snapshot '" + snapshotName + "': " + reason);
+    }
+
     virDomainSnapshotFree(snap);
     virDomainFree(dom);
 
-    return (ret == 0) ? VMResult::success()
-                      : VMResult::failure("Failed to revert snapshot: " + snapshotName);
+    return VMResult::success();
 }
 
 VMResult LibvirtVMService::deleteSnapshot(const std::string& vmName, const std::string& snapshotName)
@@ -618,10 +629,17 @@ VMResult LibvirtVMService::deleteSnapshot(const std::string& vmName, const std::
     // flags=0 : このスナップショットのみ削除（子は親側へ付け替えられる）
     int ret = virDomainSnapshotDelete(snap, 0);
 
+    if (ret != 0) {
+        // 失敗理由は Free より先に取り出す（Free を呼ぶと Libvirt 内部のエラーが消える）
+        std::string reason = virGetLastErrorMessage();
+        virDomainSnapshotFree(snap);
+        virDomainFree(dom);
+        return VMResult::failure("Failed to delete snapshot '" + snapshotName + "': " + reason);
+    }
+
     virDomainSnapshotFree(snap);
     virDomainFree(dom);
 
-    return (ret == 0) ? VMResult::success()
-                      : VMResult::failure("Failed to delete snapshot: " + snapshotName);
+    return VMResult::success();
 }
 
