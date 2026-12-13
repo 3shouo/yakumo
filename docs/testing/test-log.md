@@ -29,6 +29,41 @@ yakumo-gui には自動テストがなく、動作確認は実機（libvirt + KV
 - GUI は Qt Creator から起動。ログは qDebug（コンソール）と `journalctl -u libvirtd` で確認。
 
 ---
+## 2026-12-08 スナップショット操作の失敗時に libvirt の理由文を表示する修正
+- ブランチ / コミット: fix/snapshot-error-messages（8738ee6）
+- 対象: SN-01, SN-04, SN-05, SN-11, SN-12, SN-13
+- 環境: 失敗をわざと起こすため、同じ myvm.qcow2 を使っている test-vm01 と test-vm02 を使った。共通環境の「1 つの qcow2 を複数 VM で共有しない」の例外にあたる。
+- 手順と結果:
+  1. 停止中の VM でスナップショットを Create した。警告は出ず、一覧に追加された。
+  2. 停止中の VM でスナップショットを Revert した。警告は出ず、★ が Revert 先に移った。
+  3. 停止中の VM でスナップショットを Delete した。警告は出ず、一覧から消えた。
+  4. test-vm02 を Start してから、停止中の test-vm01 で「b2-test」という名前で Create した。理由文の付いた警告（メッセージ A）が出て、スナップショットは作成されなかった。
+  5. 手順 4 と同じ状態で、test-vm01 の snaptest02（running 状態のスナップショット）を Revert した。理由文の付いた警告（メッセージ B）が出て、Revert されなかった。
+  6. 手順 4 と同じ状態で、test-vm01 の snaptest02 を Delete した。警告は出ず、一覧から消えた。
+  7. test-vm02 を ForceStop で停止してから、test-vm01 で既存の名前「snaptest01」を指定して Create した。理由文の付いた警告（メッセージ C）が出て、スナップショットは作成されなかった。
+- 表示されたメッセージ:
+  - メッセージ A（手順 4）。別のプロセスが qcow2 を使用中で、書き込みロックを取れなかったという内容。
+    ```
+    Failed to create snapshot 'b2-test': internal error: Child process (/usr/bin/qemu-img snapshot -c b2-test /var/lib/libvirt/images/myvm.qcow2) unexpected exit status 1: qemu-img: Could not open '/var/lib/libvirt/images/myvm.qcow2': Failed to get "write" lock
+    Is another process using the image [/var/lib/libvirt/images/myvm.qcow2]?
+    ```
+  - メッセージ B（手順 5）。Revert のために起動しようとした QEMU が、同じく書き込みロックを取れずに終了したという内容。途中の QEMU の起動オプションは省略した。
+    ```
+    Failed to revert snapshot 'snaptest02': internal error: process exited while connecting to monitor: （中略）: Failed to get "write" lock
+    Is another process using the image [/var/lib/libvirt/images/myvm.qcow2]?
+    ```
+  - メッセージ C（手順 7）。同じ名前のスナップショットが既にあるという内容。「moment」は libvirt 内部でのスナップショット類の呼び名。
+    ```
+    Failed to create snapshot 'snaptest01': operation failed: domain moment snaptest01 already exists
+    ```
+- 気づき:
+  - 修正前は「Failed to create snapshot」としか表示されなかった。修正後は、コロンの後ろに libvirt の理由文が付き、失敗の原因が読み取れるようになった。
+  - 手順 4 と 5 で働いたのは、QEMU のイメージロックである。稼働中の QEMU が qcow2 を開いている間、別のプロセスからの書き込みは拒否される。同時に書き込んでイメージが壊れるのを防ぐための仕組み。
+  - 手順 6 の Delete は成功と表示されたが、実際には qcow2 の中にスナップショットの本体が残っていた。`virsh snapshot-list test-vm01` には snaptest02 が無いのに、`qemu-img snapshot -l myvm.qcow2` には snaptest02（ID 6、532 MiB）が残っている。libvirt が管理情報だけを消して成功を返したとみられる（libvirt 10.0.0、qemu-img 8.2.2）。
+  - この残骸は yakumo の一覧に表示されず、yakumo からは消せない。libvirt が成功を返すため、yakumo 側の戻り値の確認では検知できない。ディスクの共有そのものを防ぐ「ディスク共有検知」が必要である根拠になる。残った snaptest02 は、2026-12-13 に両方の VM を停止した状態で `qemu-img snapshot -d` を使って削除した。
+  - Delete と一覧取得が失敗する状況は実機で作れなかった。この 2 つの失敗時の文言は、コードの目視確認だけで済ませた。
+- 判定: 一部保留。Create と Revert の失敗時の表示、および 3 操作の成功時の動作は合格。Delete と一覧取得の失敗時の表示は未確認。
+
 ## 2026-11-16 Snapshot ダイアログを閉じた後の一覧更新
 - ブランチ / コミット: fix/refresh-after-snapshot-dialog（0a2cdfd）
 - 対象: SN-09

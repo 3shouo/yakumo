@@ -48,7 +48,9 @@ ID は test-log.md から参照するためのもの。項目を増やすとき�
 | SN-08 | Create 中に ☓ / Esc / Close | 閉じない（② 実装後） |
 | SN-09 | ダイアログ内で Revert してから Close | MainWindow の状態列・詳細・ボタンが即座に更新される |
 | SN-10 | ダイアログを開いた直後、何も選択せずに Revert / Delete | 「Please select a snapshot.」が出る |
-
+| SN-11 | 既存のスナップショットと同じ名前を指定して Create する | 「Failed to create snapshot '名前': 」に続けて libvirt の理由文（already exists）が表示され、作成されない |
+| SN-12 | 同じ qcow2 を使う別の VM を起動しておき、停止中の VM で Create する | libvirt の理由文（Failed to get "write" lock）が表示され、作成されない |
+| SN-13 | SN-12 と同じ状態で、running 状態のスナップショットへ Revert する | 「Failed to revert snapshot '名前': 」に続けて libvirt の理由文が表示され、Revert されない |
 
 ## VNC コンソール
 | ID | 手順 | 期待結果 |
