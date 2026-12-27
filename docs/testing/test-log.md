@@ -29,6 +29,63 @@ yakumo-gui には自動テストがなく、動作確認は実機（libvirt + KV
 - GUI は Qt Creator から起動。ログは qDebug（コンソール）と `journalctl -u libvirtd` で確認。
 
 ---
+## 2026-12-27 ディスク共有検知（作成時と起動時の照合）
+- ブランチ / コミット: feature/disk-share-check（987c90e）
+- 対象: CR-01, CR-07, CR-08, LC-01, LC-07, LC-08, WD-01
+- 環境: 同じ myvm.qcow2 を使っている test-vm01 と test-vm02 を、共有検知のテスト用として使った。
+- 変更の内容: VM の作成時に、定義済みのどれかの VM が同じディスクイメージを使っていれば作成を拒否する。VM の起動時に、稼働中の別の VM が同じディスクイメージを使っていれば起動を拒否する。どちらも、使用中の VM の名前を文言に入れる。
+- 手順と結果:
+  1. 名前 share-test、ディスク `/var/lib/libvirt/images/myvm.qcow2` で作成した。メッセージ A の警告が出て、VM は作成されなかった。
+  2. test-vm01 を Start した。正常に起動し、コンソールからログインできた。
+  3. 続けて test-vm02 を Start した。メッセージ B の警告が出て、test-vm02 は停止中のままだった。
+  4. test-vm01 を ForceStop してから test-vm02 を Start した。起動した。
+  5. test-vm02 を ForceStop してから、ディスクを共有していない test-vm03 を Start した。正常に起動し、コンソールからログインできた。
+  6. myvm.qcow2 へのシンボリックリンク `/home/fujisawa/myvm-link.qcow2` を作り、名前 link-test でそのパスを指定して作成した。メッセージ A と同じ内容の警告が出て、VM は作成されなかった。文言のパスにはリンクのほうが表示された。
+  7. `qemu-img create -f qcow2 ~/share-test.qcow2 1G` で空のイメージを作り、名前 share-test01 で作成した。作成に成功した。
+  8. 同じイメージを指定して、名前 share-test02 で作成した。使用中の VM として share-test01 の名前が入った警告が出て、VM は作成されなかった。
+  9. test-vm03 が稼働中に `sudo pkill -9 -f 'guest=test-vm03'` を実行した。およそ 5 秒以内に自動で再起動が始まり、一覧の状態は Running になった。ステータスバーの通知は確認していない。
+- メッセージ A（手順 1）:
+
+  ```
+  Disk image '/var/lib/libvirt/images/myvm.qcow2' is already used by VM 'test-vm01', 'test-vm02'. Sharing one disk image between VMs can cause data loss. Copy the image file and use the copy for the new VM.
+  ```
+
+- メッセージ B（手順 3）:
+
+  ```
+  Cannot start VM 'test-vm02': its disk image '/var/lib/libvirt/images/myvm.qcow2' is in use by running VM 'test-vm01'. Stop that VM first, or give this VM its own copy of the image.
+  ```
+
+- 気づき:
+  - 2026-12-13 の調査で見た QEMU のエラーと違い、どの VM がディスクを使っているかが文言で分かるようになった。
+  - 起動時の照合は稼働中の VM だけを相手にしている。そのため、共有している 2 台を交互に起動することはできる（手順 4）。この使い方ではスナップショットが混線するおそれがあり、知らせるには「警告して続行」の仕組みが要る。今回は見送った。
+  - 照合の対象は、VM の定義に直接書かれたファイルだけである。qcow2 の親ファイル（バッキングファイル）と、物理ディスクを直接使う VM は照合していない。
+  - 照合そのものが失敗した場合（他の VM の定義を読めない場合）は、作成も起動も止めるようにしてある。この経路は、失敗を意図的に起こす方法がないため、実機では確認していない。
+- 判定: 合格（照合失敗時の経路は未確認）
+
+## 2026-12-13 同じ qcow2 を共有する VM の同時起動（ディスク共有検知の事前調査）
+- ブランチ / コミット: main（125afe7）。yakumo-gui は使わず、virsh だけで確認した。
+- 対象: ディスク共有検知機能を設計する前に、libvirt と QEMU が素の状態でどこまで防いでくれるかを確認した。checklist.md に対応する ID はまだない。
+- 環境: 同じ myvm.qcow2 を使っている test-vm01 と test-vm02 を使った。共通環境の「1 つの qcow2 を複数 VM で共有しない」の例外にあたる。QEMU は 8.2.2。
+- 手順と結果:
+  1. `virsh -c qemu:///system start test-vm01` を実行した。test-vm01 は正常に起動した。
+  2. 続けて `virsh -c qemu:///system start test-vm02` を実行した。起動は失敗し、下のエラーが表示された。
+  3. `virsh -c qemu:///system list --all` で確認した。test-vm01 は running、test-vm02 は shut off のままだった。
+  4. `virsh -c qemu:///system destroy test-vm01` で test-vm01 を停止し、実験前の状態に戻した。
+- 手順 2 のエラー（タイムスタンプと QEMU の引数は省略）:
+
+  ```
+  error: Failed to start domain 'test-vm02'
+  error: internal error: process exited while connecting to monitor: ... Failed to get "write" lock
+  Is another process using the image [/var/lib/libvirt/images/myvm.qcow2]?
+  ```
+
+- 気づき:
+  - 同じ qcow2 を 2 台が同時に書き込みで開くことは、QEMU のイメージロック（起動時にディスクファイルへかける排他ロック）が防いでいる。yakumo が何もしなくても、同時起動でディスクが壊れることはない。
+  - ただし、エラーに出るのは起動に失敗した VM の名前とディスクのパスだけで、そのディスクをどの VM が使っているかは書かれていない。利用者は原因の VM を自分で探す必要がある。
+  - ディスク共有検知機能では、使用中の VM の名前を添えて断るようにしたい。yakumo-gui の Start ボタンで同じ操作をしたときの表示は、今回は確認していない。
+  - 判定: 検証完了
+
 ## 2026-12-08 スナップショット操作の失敗時に libvirt の理由文を表示する修正
 - ブランチ / コミット: fix/snapshot-error-messages（8738ee6）
 - 対象: SN-01, SN-04, SN-05, SN-11, SN-12, SN-13
