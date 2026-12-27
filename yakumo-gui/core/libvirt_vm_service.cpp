@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cctype>
+#include <vector>
 
 
 
@@ -93,6 +94,155 @@ static std::string escapeXml(const std::string& text)
     }
     return escaped;
 }
+
+// １台のVMの定義XMLを読み、ディスクとして使用しているファイルのパスを outPaths に集める
+// 対象は<disk type='file' device='disk'>だけ。CD-ROM やフロッピーは複数VMでの共有が普通なので集めない
+// バッキングファイル（<backingStore> の中の <source>）は辿らない
+VMResult collectDiskFiles(virDomainPtr dom, std::vector<std::string>* outPaths)
+{
+    if (!dom || !outPaths){                                                 // 入力か出力先がなければ何もできない
+        return VMResult::failure("内部エラー : 引数が指定されていません");
+    }
+    outPaths->clear();                                                      // 前回の内容が残らないように空にしておく
+
+    char* xml = virDomainGetXMLDesc(dom, 0);                                // VM定義XMLをC文字列で取得
+    if(!xml){
+        std::string reason = virGetLastErrorMessage();
+        return VMResult::failure("Failed to get domain XML: " + reason);
+    }
+
+    QDomDocument document;
+    bool parsed = document.setContent(QString::fromUtf8(xml));              // XML文字列を解析してDOMツリー化
+    free(xml);                                                              // libvirtがmallocで確保した文字列なのでfreeで解放する
+
+    if (!parsed){
+        return VMResult::failure("Failed to parse domain XML");
+    }
+
+    QDomNodeList diskNodes = document.elementsByTagName("disk");            // <disk>要素を全部集める
+
+    for (int i = 0; i < diskNodes.count(); i++) {
+        QDomElement disk = diskNodes.at(i).toElement();
+
+        if (disk.attribute("type") != "file") {                             // ファイル以外（block、networkなど）は読み飛ばす
+            continue;
+        }
+
+        if (disk.attribute("device", "disk") != "disk") {                   // cdrom・floppyは読み飛ばす（省略時はdisk扱い）
+            continue;
+        }
+
+        QString file = disk.firstChildElement("source").attribute("file"); // 直下の<source>のfile属性
+        if (file.isEmpty()){                                                // 空のドライブなどは読み飛ばす
+            continue;
+        }
+
+        outPaths->push_back(file.toStdString());                            // 見つかったパスを出力先へ追加
+    }
+
+    return VMResult::success();
+}
+
+// 2つのパスが同じファイルを指しているかを判定する
+// シンボリックリンクやハードリンクで別名になっていても、実体が同じならtrueを返す
+bool isSameFile(const std::string& pathA, const std::string& pathB)
+{
+    std::error_code ec;                                                     // 例外の代わりにエラーを受け取る入れ物
+    if(std::filesystem::equivalent(pathA, pathB, ec)){                      // 実体（デバイス番号とinode番号）が同じか
+        return true;
+    }
+
+    // どちらかのファイルが無いなどで実体が比べられない場合は整理したパス文字列で比べる
+    return std::filesystem::path(pathA).lexically_normal() ==
+           std::filesystem::path(pathB).lexically_normal();
+}
+
+// 1台のVMが diskPath と同じファイルをディスクに使用していれば、そのVMを outNames に追加する
+// selfName と同じ名前のVMは調べない（起動しようとしているVM自身を除外するため）
+VMResult checkDomainForDisk(virDomainPtr dom, const std::string& diskPath, const std::string& selfName, std::vector<std::string>* outNames)
+{
+    if (!dom || !outNames){                                                 // 入力か出力先がなければ何もできない
+        return VMResult::failure("内部エラー : 引数が指定されていません");
+    }
+
+    const char* rawName = virDomainGetName(dom);                            // VM名を取得（domが持つ文字列なのでfree不要）
+    if (!rawName){
+        std::string reason = virGetLastErrorMessage();
+        return VMResult::failure("Failed to get domain name: " + reason);
+    }
+    std::string vmName = rawName;                                           // 扱いやすいstd::stringへコピー
+
+    if (vmName == selfName){
+        return VMResult::success();                                         // 自分自身は照合の対象外
+    }
+
+    std::vector<std::string> paths;                                         // このVMのディスクパスの受取用
+    VMResult collected = collectDiskFiles(dom, &paths);
+    if (!collected.ok) {
+        return VMResult::failure("Failed to read disks of VM '" + vmName + "': " + collected.message);
+    }
+
+    for (const std::string& path : paths) {
+        if (isSameFile(path, diskPath)){
+            outNames->push_back(vmName);                                    // 同じディスクを使用しているVMとして記録
+            break;                                                          // 同じVM名を二重に入れない
+        }
+    }
+
+    return VMResult::success();
+}
+
+// diskPath と同じファイルをディスクに使用しているVMの名前を outNames に集める
+// selfName : 照合から除外するVMの名前。除外しないなら空文字列を渡す
+// activeOnly : true なら稼働中のVMだけ、false なら停止中も含めた全VMを調べる
+// 1台でも定義を読めなければ失敗を返す（確認できないまま通さない）
+VMResult findDiskConflicts(virConnectPtr conn, const std::string& diskPath,
+                            const std::string& selfName, bool activeOnly,
+                            std::vector<std::string>* outNames)
+{
+    if (!conn || !outNames) {                                              // 接続か出力先がなければ何もできない
+        return VMResult::failure("内部エラー : 引数が指定されていません");
+    }
+    outNames->clear();                                                     // 前回の内容が残らないように空にしておく
+
+    unsigned int flags = VIR_CONNECT_LIST_DOMAINS_ACTIVE;                  // 稼働中のVMは必ず調べる
+    if (!activeOnly){
+        flags |= VIR_CONNECT_LIST_DOMAINS_INACTIVE;                       // 指定があれば停止中のVMも調べる
+    }
+
+    virDomainPtr* domains = nullptr;                                       // ドメインの配列（libvirt側が確保する）
+    int count = virConnectListAllDomains(conn, &domains, flags);
+    if (count < 0){
+        std::string reason = virGetLastErrorMessage();
+        return VMResult::failure("Failed to list domains: " + reason);
+    }
+
+    VMResult result = VMResult::success();                                 // 途中で失敗したらここにいれて、解放だけは最後まで続ける
+
+    for (int i = 0; i < count; i++) {
+        if (result.ok) {
+            result = checkDomainForDisk(domains[i], diskPath, selfName, outNames);
+        }
+        virDomainFree(domains[i]);                                         // 個々のドメインハンドルを解放
+    }
+    free(domains);                                                         // 配列本体はlibvirtがCのmallocで確保したのでfreeで解放
+
+    return result;
+}
+
+// VM名の一覧を'a', 'b'の形の1つの文字列にまとめる（エラーメッセージ用）
+std::string joinNames(const std::vector<std::string>& names)
+{
+    std::string joined;                                                    // 結果を組み立てていく文字列（最初は空）
+    for (const std::string& name : names) {
+        if (!joined.empty()) {                                             // 2つ目以降の前には区切りを入れる
+            joined += ", ";
+        }
+        joined += "'" + name + "'";                                         // 名前を引用符で囲んで追加
+    }
+    return joined;
+}
+
 } // namespace
 
 // ---- VMライフサイクル ----
@@ -159,6 +309,22 @@ VMResult LibvirtVMService::createVM(
         return VMResult::failure("Domain already exists");
     }
 
+    // 同じディスクイメージを使っているVMがすでにあれば作成を拒否する（停止中のVMも対象）
+    std::vector<std::string> conflictNames;                          // 同じディスクを使用しているVM名の受取用
+    VMResult conflictCheck = findDiskConflicts(conn.get(), diskPath, "", false, &conflictNames);
+    if (!conflictCheck.ok) {                                          // 確認できなかった場合は安全のため作成しない
+        return VMResult::failure(
+            "Could not verify that the disk image is unused, so the VM was not created:" + 
+            conflictCheck.message);
+    }
+
+    if (!conflictNames.empty()) {                                   // 1台でも見つかったら拒否
+        return VMResult::failure(
+            "Disk image '" + diskPath + "' is already used by VM " + joinNames(conflictNames) +
+            ". Sharing one disk image between VMs can cause data loss. " +
+            "Copy the image file and use the copy for the new VM.");
+    }
+
     std::string escapedName = escapeXml(name);
     std::string escapedDiskPath = escapeXml(diskPath);
 
@@ -216,6 +382,31 @@ VMResult LibvirtVMService::startVM(const std::string& name)
     virDomainPtr dom = virDomainLookupByName(conn.get(), name.c_str());     //名前からVM（ドメイン）を検索
     if(!dom){
         return VMResult::failure("Domain not found: " + name);
+    }
+
+    // 起動前に、このVMのディスクを稼働中の別のVMが使用していないか確認する
+    std::vector<std::string> diskPaths;                                     // このVM自身のディスクパスの受取用
+    VMResult collected = collectDiskFiles(dom, &diskPaths);
+    if (!collected.ok) {                                                    // 自分の定義を読めなければ安全のため起動しない
+        virDomainFree(dom);
+        return VMResult::failure("Could not read the disks of VM '" + name + "', so it was not started: " + collected.message);
+    }
+
+    for (const std::string& diskPath : diskPaths) {
+        std::vector<std::string> conflictNames;
+        VMResult conflictCheck = findDiskConflicts(conn.get(), diskPath, name, true, &conflictNames);
+        if (!conflictCheck.ok) {
+            virDomainFree(dom);
+            return VMResult::failure("Could not verify that the disks of VM '" + name + "' are unused, so it was not started: " + conflictCheck.message);
+        }
+
+        if (!conflictNames.empty()) {
+            virDomainFree(dom);
+            return VMResult::failure(
+                "Cannot start VM '" + name + "': its disk image '" + diskPath +
+                "' is in use by running VM " + joinNames(conflictNames) +
+                ". Stop that VM first, or give this VM its own copy of the image.");
+        }
     }
 
     int ret = virDomainCreate(dom);         // 起動（libvirtではCreateが「起動」の意味）
@@ -342,7 +533,6 @@ VMResult LibvirtVMService::deleteVM(const std::string& name)
 }
 
 // ---- 情報取得 ----
-
 VMResult LibvirtVMService::listVMs(std::vector<VMInfo>* outVms)
 {
     if (!outVms) {                              // 出力先がなければ何もできない
